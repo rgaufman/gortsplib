@@ -628,7 +628,7 @@ type Client struct {
 	lastRange             *headers.Range
 	checkTimeoutTimer     *time.Timer
 	checkTimeoutInitial   bool
-	tcpLastInboundTime    atomic.Int64
+	tcpLastRTPTime        atomic.Int64
 	keepAlivePeriod       time.Duration
 	keepAliveTimer        *time.Timer
 	closeError            error
@@ -1145,6 +1145,8 @@ func (c *Client) startTransportRoutines() {
 	if c.setuppedTransport.Protocol == ProtocolTCP {
 		c.tcpFrame = &base.InterleavedFrame{}
 		c.tcpBuffer = make([]byte, c.MaxPacketSize+4)
+		// the wait for the first RTP packet starts now.
+		c.tcpLastRTPTime.Store(c.TimeNow().Unix())
 	}
 
 	// always enable keepalives unless we are recording with TCP
@@ -1410,14 +1412,11 @@ func (c *Client) do(req *base.Request, skipResponse bool) (*base.Response, error
 	return res, nil
 }
 
+// Only RTP counts as activity (TetherX): a source that sends RTCP sender reports and no RTP
+// (a Hanwha recorder channel, 22 Dec 2026) would otherwise stay up for ever with no media.
 func (c *Client) atLeastOneUDPPacketHasBeenReceived() bool {
 	for _, ct := range c.setuppedMedias {
 		lft := ct.udpRTPListener.lastPacketTime.Load()
-		if lft != 0 {
-			return true
-		}
-
-		lft = ct.udpRTCPListener.lastPacketTime.Load()
 		if lft != 0 {
 			return true
 		}
@@ -1432,18 +1431,13 @@ func (c *Client) isInUDPTimeout() bool {
 		if now.Sub(lft) < c.ReadTimeout {
 			return false
 		}
-
-		lft = time.Unix(ct.udpRTCPListener.lastPacketTime.Load(), 0)
-		if now.Sub(lft) < c.ReadTimeout {
-			return false
-		}
 	}
 	return true
 }
 
 func (c *Client) isInTCPTimeout() bool {
 	now := c.TimeNow()
-	lft := time.Unix(c.tcpLastInboundTime.Load(), 0)
+	lft := time.Unix(c.tcpLastRTPTime.Load(), 0)
 	return now.Sub(lft) >= c.ReadTimeout
 }
 

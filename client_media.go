@@ -374,6 +374,7 @@ func (cm *clientMedia) readPacketRTPTCPPlay(payload []byte) bool {
 	cm.bytesReceived.Add(uint64(len(payload)))
 
 	now := cm.c.TimeNow()
+	cm.c.tcpLastRTPTime.Store(now.Unix())
 
 	return cm.readPacketRTP(payload, now)
 }
