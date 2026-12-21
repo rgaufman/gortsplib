@@ -1,5 +1,25 @@
 # TetherX camera-compatibility integration
 
+## Upstream sync, 22 December 2026
+
+Branch `tetherx-sync-d738b769` replays the fork delta of `tetherx-sync-caf3f117` (the gortsplib of
+MediaMTX tx.25 to tx.27) onto upstream main `d738b769` (v5.8.0, mediacommon 2.11.0), without
+conflicts. The two tetherx-provision patches are now commits here:
+
+- `gortsplib-lost-slices.patch` (tx.26): parameter sets whose slices were lost stay in the buffer
+  and lead the next picture. `TestDecodeLostIDRAfterParameterSets` fails on plain upstream
+  `d738b769` for H264 and H265, so upstream still has this fault.
+- `gortsplib-rtp-only-alive.patch` (tx.27): only RTP counts as activity in the UDP and TCP timeouts
+  and the automatic transport fallback.
+
+Every carried fix was rechecked for a network packet loss cause. None was one: the H265
+marker-on-every-slice capture has exactly four marker bits per picture (1136 for 284), which loss
+cannot add, and the other changes follow from SDP or protocol behaviour.
+
+OBSERVED on macOS arm64, Go 1.27.5, `go test -race ./...`: every subpackage passes. In the root
+package six multicast and source-check tests fail as they do on plain upstream on this machine, and
+eight `TestServerRecord*` tests then fail with UDP port 8001 still bound; run alone they pass.
+
 ## Upstream sync, 7 November 2026
 
 PROVEN: merged upstream main `e4283d1721bc46f55a177bed164d7b59a51b635d`.
