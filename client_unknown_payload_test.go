@@ -1,4 +1,4 @@
-package gortsplib
+package gortsplib_test //nolint:revive
 
 import (
 	"net"
@@ -9,6 +9,7 @@ import (
 	"github.com/pion/rtp"
 	"github.com/stretchr/testify/require"
 
+	"github.com/bluenviron/gortsplib/v5"
 	"github.com/bluenviron/gortsplib/v5/pkg/base"
 	"github.com/bluenviron/gortsplib/v5/pkg/description"
 	"github.com/bluenviron/gortsplib/v5/pkg/format"
@@ -30,18 +31,18 @@ func TestClientPlayUnknownPayloadTypeStats(t *testing.T) {
 
 	for _, transport := range []string{"udp", "tcp"} {
 		t.Run(transport, func(t *testing.T) {
-			var stream *ServerStream
+			var stream *gortsplib.ServerStream
 
-			s := &Server{
+			s := &gortsplib.Server{
 				RTSPAddress: "127.0.0.1:" + strconv.Itoa(freeLoopbackPort(t)),
 				Handler: &testServerHandler{
-					onDescribe: func(_ *ServerHandlerOnDescribeCtx) (*base.Response, *ServerStream, error) {
+					onDescribe: func(_ *gortsplib.ServerHandlerOnDescribeCtx) (*base.Response, *gortsplib.ServerStream, error) {
 						return &base.Response{StatusCode: base.StatusOK}, stream, nil
 					},
-					onSetup: func(_ *ServerHandlerOnSetupCtx) (*base.Response, *ServerStream, error) {
+					onSetup: func(_ *gortsplib.ServerHandlerOnSetupCtx) (*base.Response, *gortsplib.ServerStream, error) {
 						return &base.Response{StatusCode: base.StatusOK}, stream, nil
 					},
-					onPlay: func(_ *ServerHandlerOnPlayCtx) (*base.Response, error) {
+					onPlay: func(_ *gortsplib.ServerHandlerOnPlayCtx) (*base.Response, error) {
 						return &base.Response{StatusCode: base.StatusOK}, nil
 					},
 				},
@@ -62,18 +63,18 @@ func TestClientPlayUnknownPayloadTypeStats(t *testing.T) {
 				Type:    description.MediaTypeVideo,
 				Formats: []format.Format{testH264Media.Formats[0], extra},
 			}
-			stream = &ServerStream{
+			stream = &gortsplib.ServerStream{
 				Server: s,
 				Desc:   &description.Session{Medias: []*description.Media{serverMedia}},
 			}
 			require.NoError(t, stream.Initialize())
 			defer stream.Close()
 
-			proto := ProtocolUDP
+			proto := gortsplib.ProtocolUDP
 			if transport == "tcp" {
-				proto = ProtocolTCP
+				proto = gortsplib.ProtocolTCP
 			}
-			c := &Client{Scheme: "rtsp", Host: s.RTSPAddress, Protocol: &proto}
+			c := &gortsplib.Client{Scheme: "rtsp", Host: s.RTSPAddress, Protocol: &proto}
 			require.NoError(t, c.Start())
 			defer c.Close()
 

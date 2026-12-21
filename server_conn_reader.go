@@ -14,6 +14,7 @@ import (
 	"github.com/bluenviron/mediacommon/v2/pkg/rewindablereader"
 	"github.com/gorilla/websocket"
 
+	"github.com/bluenviron/gortsplib/v5/internal/wsreadwriter"
 	"github.com/bluenviron/gortsplib/v5/pkg/base"
 	"github.com/bluenviron/gortsplib/v5/pkg/conn"
 	"github.com/bluenviron/gortsplib/v5/pkg/liberrors"
@@ -169,14 +170,28 @@ func (cr *serverConnReader) handleTunneling(in io.ReadWriter) (io.ReadWriter, er
 				return nil, err
 			}
 
-			cr.sc.httpReadBuf = buf
+			cr.sc.httpBuf = buf
+			cr.sc.httpTunnelID = req.Header.Get("X-Sessioncookie")
+			cr.sc.httpIsPOST = (req.Method == http.MethodPost)
+			cr.sc.chHTTPOK = make(chan struct{})
 
-			err = cr.sc.s.handleHTTPChannel(serverHandleHTTPChannelReq{
-				sc:       cr.sc,
-				write:    (req.Method == http.MethodPost),
-				tunnelID: req.Header.Get("X-Sessioncookie"),
-			})
-			return nil, err
+			cr.sc.s.handleHTTPChannel(cr.sc)
+
+			t := time.NewTimer(5 * time.Second)
+			defer t.Stop()
+
+			select {
+			case <-cr.sc.chHTTPOK:
+			case <-cr.sc.ctx.Done():
+				return nil, fmt.Errorf("terminated")
+			case <-t.C:
+				if cr.sc.httpIsPOST {
+					return nil, fmt.Errorf("did not find a corresponding HTTP GET request")
+				}
+				return nil, fmt.Errorf("did not find a corresponding HTTP POST request")
+			}
+
+			return nil, errHTTPUpgraded
 
 		case isWebSocketTunnel(req):
 			resw := &wsResponseWriter{r: cr.sc.nconn, buf: buf, w: in, req: req}
@@ -193,7 +208,7 @@ func (cr *serverConnReader) handleTunneling(in io.ReadWriter) (io.ReadWriter, er
 			cr.sc.tunnel = TunnelWebSocket
 			cr.sc.propsMutex.Unlock()
 
-			return makeReadWriter(&wsReader{wc: wconn}, &wsWriter{wc: wconn}), nil
+			return &wsreadwriter.ReadWriter{Conn: wconn}, nil
 
 		default:
 			res := http.Response{

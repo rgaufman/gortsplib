@@ -1,8 +1,10 @@
 package gortsplib
 
 import (
+	"bufio"
 	"context"
 	"crypto/tls"
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"net"
@@ -45,13 +47,6 @@ type serverFindOrCreateSessionReq struct {
 	id     string
 	create bool
 	res    chan serverFindOrCreateSessionRes
-}
-
-type serverHandleHTTPChannelReq struct {
-	sc       *ServerConn
-	write    bool
-	tunnelID string
-	res      chan error
 }
 
 type serverGetMulticastIPReq struct {
@@ -115,6 +110,12 @@ type Server struct {
 	// authentication methods.
 	// It defaults to plain and digest+MD5.
 	AuthMethods []auth.Method
+	// period of RTCP sender reports.
+	// It defaults to 10 seconds.
+	SenderReportPeriod time.Duration
+	// period of RTCP receiver reports.
+	// It defaults to 10 seconds.
+	ReceiverReportPeriod time.Duration
 
 	//
 	// Handler (optional)
@@ -136,34 +137,34 @@ type Server struct {
 	// When nil, Listen and tls.NewListener are used in its place.
 	// It defaults to nil.
 	TLSListen func(network string, laddr string, config *tls.Config) (net.Listener, error)
+	// function used to get the current time.
+	// It defaults to time.Now.
+	TimeNow func() time.Time
 
 	//
 	// private
 	//
 
-	timeNow              func() time.Time
-	senderReportPeriod   time.Duration
-	receiverReportPeriod time.Duration
-	checkStreamPeriod    time.Duration
+	checkStreamPeriod time.Duration
 
-	ctx              context.Context
-	ctxCancel        func()
-	wg               sync.WaitGroup
-	multicastNet     *net.IPNet
-	multicastNextIP  net.IP
-	tcpListener      *serverTCPListener
-	udpRTPListener   *serverUDPListener
-	udpRTCPListener  *serverUDPListener
-	conns            map[*ServerConn]struct{}
-	httpReadChannels map[*ServerConn]chan error
-	sessions         map[string]*ServerSession
-	closeError       error
+	ctx             context.Context
+	ctxCancel       func()
+	wg              sync.WaitGroup
+	multicastNet    *net.IPNet
+	multicastNextIP net.IP
+	tcpListener     *serverTCPListener
+	udpRTPListener  *serverUDPListener
+	udpRTCPListener *serverUDPListener
+	conns           map[*ServerConn]struct{}
+	httpChannels    map[*ServerConn]struct{}
+	sessions        map[string]*ServerSession
+	closeError      error
 
 	// in
 	chNewConn             chan net.Conn
 	chListenError         chan error
 	chCloseConn           chan *ServerConn
-	chHandleHTTPChannel   chan serverHandleHTTPChannelReq
+	chHandleHTTPChannel   chan *ServerConn
 	chFindOrCreateSession chan serverFindOrCreateSessionReq
 	chCloseSession        chan *ServerSession
 	chGetMulticastIP      chan serverGetMulticastIPReq
@@ -196,6 +197,12 @@ func (s *Server) Start() error {
 		// since it prevents FFmpeg from authenticating
 		s.AuthMethods = []auth.Method{auth.MethodBasic, auth.MethodDigestMD5}
 	}
+	if s.SenderReportPeriod == 0 {
+		s.SenderReportPeriod = 10 * time.Second
+	}
+	if s.ReceiverReportPeriod == 0 {
+		s.ReceiverReportPeriod = 10 * time.Second
+	}
 
 	// system functions
 	if s.Listen == nil {
@@ -204,17 +211,11 @@ func (s *Server) Start() error {
 	if s.ListenPacket == nil {
 		s.ListenPacket = net.ListenPacket
 	}
+	if s.TimeNow == nil {
+		s.TimeNow = time.Now
+	}
 
 	// private
-	if s.timeNow == nil {
-		s.timeNow = time.Now
-	}
-	if s.senderReportPeriod == 0 {
-		s.senderReportPeriod = 10 * time.Second
-	}
-	if s.receiverReportPeriod == 0 {
-		s.receiverReportPeriod = 10 * time.Second
-	}
 	if s.checkStreamPeriod == 0 {
 		s.checkStreamPeriod = 1 * time.Second
 	}
@@ -341,11 +342,11 @@ func (s *Server) Start() error {
 	}
 
 	s.conns = make(map[*ServerConn]struct{})
-	s.httpReadChannels = make(map[*ServerConn]chan error)
+	s.httpChannels = make(map[*ServerConn]struct{})
 	s.sessions = make(map[string]*ServerSession)
 	s.chNewConn = make(chan net.Conn)
 	s.chCloseConn = make(chan *ServerConn)
-	s.chHandleHTTPChannel = make(chan serverHandleHTTPChannelReq)
+	s.chHandleHTTPChannel = make(chan *ServerConn)
 	s.chFindOrCreateSession = make(chan serverFindOrCreateSessionReq)
 	s.chCloseSession = make(chan *ServerSession)
 	s.chGetMulticastIP = make(chan serverGetMulticastIPReq)
@@ -424,34 +425,47 @@ func (s *Server) runInner() error {
 				continue
 			}
 			delete(s.conns, sc)
-			delete(s.httpReadChannels, sc)
+			delete(s.httpChannels, sc)
 			sc.Close()
 
-		case req := <-s.chHandleHTTPChannel:
-			if _, ok := s.conns[req.sc]; !ok {
+		case httpSC := <-s.chHandleHTTPChannel:
+			if _, ok := s.conns[httpSC]; !ok {
 				continue
 			}
-			if !req.write {
-				req.sc.httpReadTunnelID = req.tunnelID
-				s.httpReadChannels[req.sc] = req.res
-			} else {
-				readChan, readChanRes := s.findHTTPReadChannel(req.sc, req.tunnelID)
-				if readChan == nil {
-					req.res <- fmt.Errorf("did not found a corresponding HTTP GET request")
-				} else {
-					delete(s.httpReadChannels, readChan)
-					close(readChanRes)
-					req.res <- errHTTPUpgraded
 
-					nconn := newServerHTTPTunnel(req.sc.nconn, req.sc.httpReadBuf, readChan.nconn)
-					sc := &ServerConn{
-						s:      s,
-						nconn:  nconn,
-						tunnel: TunnelHTTP,
-					}
-					sc.initialize()
-					s.conns[sc] = struct{}{}
+			s.httpChannels[httpSC] = struct{}{}
+
+			otherChannel := s.findOtherHTTPChannel(httpSC)
+
+			if otherChannel != nil {
+				delete(s.httpChannels, otherChannel)
+				delete(s.httpChannels, httpSC)
+
+				var postConn net.Conn
+				var postConnBuf *bufio.Reader
+				var getConn net.Conn
+
+				if httpSC.httpIsPOST {
+					postConn = httpSC.nconn
+					postConnBuf = httpSC.httpBuf
+					getConn = otherChannel.nconn
+				} else {
+					postConn = otherChannel.nconn
+					postConnBuf = otherChannel.httpBuf
+					getConn = httpSC.nconn
 				}
+
+				nconn := newServerHTTPTunnel(postConn, postConnBuf, getConn)
+				sc := &ServerConn{
+					s:      s,
+					nconn:  nconn,
+					tunnel: TunnelHTTP,
+				}
+				sc.initialize()
+				s.conns[sc] = struct{}{}
+
+				close(otherChannel.chHTTPOK)
+				close(httpSC.chHTTPOK)
 			}
 
 		case req := <-s.chFindOrCreateSession:
@@ -490,16 +504,11 @@ func (s *Server) runInner() error {
 			ss.Close()
 
 		case req := <-s.chGetMulticastIP:
-			ip32 := uint32(s.multicastNextIP[0])<<24 | uint32(s.multicastNextIP[1])<<16 |
-				uint32(s.multicastNextIP[2])<<8 | uint32(s.multicastNextIP[3])
-			mask := uint32(s.multicastNet.Mask[0])<<24 | uint32(s.multicastNet.Mask[1])<<16 |
-				uint32(s.multicastNet.Mask[2])<<8 | uint32(s.multicastNet.Mask[3])
+			ip32 := binary.BigEndian.Uint32(s.multicastNextIP)
+			mask := binary.BigEndian.Uint32(s.multicastNet.Mask)
 			ip32 = (ip32 & mask) | ((ip32 + 1) & ^mask)
 			ip := make(net.IP, 4)
-			ip[0] = byte(ip32 >> 24)
-			ip[1] = byte(ip32 >> 16)
-			ip[2] = byte(ip32 >> 8)
-			ip[3] = byte(ip32)
+			binary.BigEndian.PutUint32(ip, ip32)
 			s.multicastNextIP = ip
 			req.res <- ip
 
@@ -520,14 +529,16 @@ func (s *Server) StartAndWait() error {
 	return s.Wait()
 }
 
-func (s *Server) findHTTPReadChannel(writeChan *ServerConn, tunnelID string) (*ServerConn, chan error) {
-	for readChan, readChanRes := range s.httpReadChannels {
-		if readChan.remoteAddr.IP.Equal(writeChan.remoteAddr.IP) &&
-			readChan.httpReadTunnelID == tunnelID {
-			return readChan, readChanRes
+func (s *Server) findOtherHTTPChannel(sc *ServerConn) *ServerConn {
+	for otherChannel := range s.httpChannels {
+		if otherChannel != sc &&
+			otherChannel.remoteAddr.IP.Equal(sc.remoteAddr.IP) &&
+			otherChannel.httpTunnelID == sc.httpTunnelID &&
+			otherChannel.httpIsPOST != sc.httpIsPOST {
+			return otherChannel
 		}
 	}
-	return nil, nil
+	return nil
 }
 
 func (s *Server) getMulticastIP() (net.IP, error) {
@@ -571,30 +582,11 @@ func (s *Server) closeSession(ss *ServerSession) {
 	}
 }
 
-func (s *Server) handleHTTPChannel(req serverHandleHTTPChannelReq) error {
-	req.res = make(chan error)
-
+func (s *Server) handleHTTPChannel(sc *ServerConn) {
 	select {
-	case s.chHandleHTTPChannel <- req:
+	case s.chHandleHTTPChannel <- sc:
 	case <-s.ctx.Done():
-		return fmt.Errorf("terminated")
 	}
-
-	if !req.write {
-		t := time.NewTimer(5 * time.Second)
-		defer t.Stop()
-
-		select {
-		case <-req.res: //nolint:errcheck
-		case <-req.sc.ctx.Done():
-			return fmt.Errorf("terminated")
-		case <-t.C:
-			return fmt.Errorf("did not found a corresponding HTTP POST request")
-		}
-		return errHTTPUpgraded
-	}
-
-	return <-req.res
 }
 
 func (s *Server) findOrCreateSession(req serverFindOrCreateSessionReq) (*ServerSession, error) {

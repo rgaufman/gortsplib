@@ -17,6 +17,7 @@ import (
 	"github.com/pion/rtp"
 
 	"github.com/bluenviron/gortsplib/v5/internal/asyncprocessor"
+	"github.com/bluenviron/gortsplib/v5/internal/srtpcontext"
 	"github.com/bluenviron/gortsplib/v5/pkg/base"
 	"github.com/bluenviron/gortsplib/v5/pkg/description"
 	"github.com/bluenviron/gortsplib/v5/pkg/format"
@@ -388,7 +389,7 @@ func (ss *ServerSession) initialize() {
 	ss.ctx = ctx
 	ss.ctxCancel = ctxCancel
 	ss.conns = make(map[*ServerConn]struct{})
-	ss.lastRequestTime = ss.s.timeNow()
+	ss.lastRequestTime = ss.s.TimeNow()
 	ss.udpCheckStreamTimer = emptyTimer()
 
 	ss.chHandleRequest = make(chan sessionRequestReq)
@@ -568,6 +569,26 @@ func (ss *ServerSession) destroyWriter() {
 	ss.writerMutex.Unlock()
 }
 
+func (ss *ServerSession) reserveUDPClientPorts(clientPorts *[2]int) error {
+	err := ss.s.udpRTPListener.addClient(ss.author.ip(), clientPorts[0])
+	if err != nil {
+		return liberrors.ErrServerUDPPortsAlreadyInUse{Port: clientPorts[0]}
+	}
+
+	err = ss.s.udpRTCPListener.addClient(ss.author.ip(), clientPorts[1])
+	if err != nil {
+		ss.s.udpRTPListener.removeClient(ss.author.ip(), clientPorts[0])
+		return liberrors.ErrServerUDPPortsAlreadyInUse{Port: clientPorts[1]}
+	}
+
+	return nil
+}
+
+func (ss *ServerSession) releaseUDPClientPorts(clientPorts *[2]int) {
+	ss.s.udpRTPListener.removeClient(ss.author.ip(), clientPorts[0])
+	ss.s.udpRTCPListener.removeClient(ss.author.ip(), clientPorts[1])
+}
+
 func (ss *ServerSession) run() {
 	defer ss.s.wg.Done()
 
@@ -625,7 +646,7 @@ func (ss *ServerSession) runInner() error {
 	for {
 		select {
 		case req := <-ss.chHandleRequest:
-			ss.lastRequestTime = ss.s.timeNow()
+			ss.lastRequestTime = ss.s.TimeNow()
 
 			if _, ok := ss.conns[req.sc]; !ok {
 				ss.propsMutex.Lock()
@@ -700,7 +721,7 @@ func (ss *ServerSession) runInner() error {
 			}
 
 		case <-ss.udpCheckStreamTimer.C:
-			now := ss.s.timeNow()
+			now := ss.s.TimeNow()
 
 			lft := ss.udpLastPacketTime.Load()
 
@@ -918,7 +939,7 @@ func (ss *ServerSession) handleRequestInner(sc *ServerConn, req *base.Request) (
 			protocol = ProtocolTCP
 		}
 
-		var srtpInCtx *wrappedSRTPContext
+		var srtpInCtx *srtpcontext.Context
 
 		if isSecure(inTH.Profile) {
 			var keyMgmt headers.KeyMgmt
@@ -929,7 +950,8 @@ func (ss *ServerSession) handleRequestInner(sc *ServerConn, req *base.Request) (
 				}, liberrors.ErrServerInvalidKeyMgmtHeader{Wrapped: err}
 			}
 
-			srtpInCtx, err = mikeyToContext(keyMgmt.MikeyMessage)
+			srtpInCtx = &srtpcontext.Context{}
+			err = srtpInCtx.FromMIKEY(keyMgmt.MikeyMessage)
 			if err != nil {
 				return &base.Response{
 					StatusCode: base.StatusBadRequest,
@@ -1091,11 +1113,11 @@ func (ss *ServerSession) handleRequestInner(sc *ServerConn, req *base.Request) (
 				}
 			}
 
-			var srtpOutCtx *wrappedSRTPContext
+			var srtpOutCtx *srtpcontext.Context
 
 			if isSecure(inTH.Profile) {
 				if ss.state == ServerSessionStatePreRecord || medi.IsBackChannel {
-					srtpOutKey := make([]byte, srtpKeyLength)
+					srtpOutKey := make([]byte, srtpcontext.KeyLength)
 					_, err = rand.Read(srtpOutKey)
 					if err != nil {
 						return &base.Response{
@@ -1103,11 +1125,11 @@ func (ss *ServerSession) handleRequestInner(sc *ServerConn, req *base.Request) (
 						}, err
 					}
 
-					srtpOutCtx = &wrappedSRTPContext{
-						key:   srtpOutKey,
-						ssrcs: ssrcsMapToList(localSSRCs),
+					srtpOutCtx = &srtpcontext.Context{
+						Key:   srtpOutKey,
+						SSRCs: ssrcsMapToList(localSSRCs),
 					}
-					err = srtpOutCtx.initialize()
+					err = srtpOutCtx.Initialize()
 					if err != nil {
 						return &base.Response{
 							StatusCode: base.StatusInternalServerError,
@@ -1118,7 +1140,7 @@ func (ss *ServerSession) handleRequestInner(sc *ServerConn, req *base.Request) (
 				}
 
 				var mk *mikey.Message
-				mk, err = contextToMikey(srtpOutCtx)
+				mk, err = srtpOutCtx.ToMIKEY()
 				if err != nil {
 					return &base.Response{
 						StatusCode: base.StatusInternalServerError,
@@ -1148,11 +1170,26 @@ func (ss *ServerSession) handleRequestInner(sc *ServerConn, req *base.Request) (
 				Profile:  inTH.Profile,
 			}
 
-			if ss.state == ServerSessionStateInitial {
-				err = stream.readerAdd(ss,
-					inTH.ClientPorts,
-				)
+			if protocol == ProtocolUDP {
+				err = ss.reserveUDPClientPorts(inTH.ClientPorts)
 				if err != nil {
+					if ss.state == ServerSessionStateInitial {
+						ss.setuppedTransport = nil
+					}
+					ss.propsMutex.Unlock()
+
+					return &base.Response{
+						StatusCode: base.StatusBadRequest,
+					}, err
+				}
+			}
+
+			if ss.state == ServerSessionStateInitial {
+				err = stream.readerAdd(ss)
+				if err != nil {
+					if protocol == ProtocolUDP {
+						ss.releaseUDPClientPorts(inTH.ClientPorts)
+					}
 					ss.setuppedTransport = nil
 					ss.propsMutex.Unlock()
 
@@ -1259,9 +1296,15 @@ func (ss *ServerSession) handleRequestInner(sc *ServerConn, req *base.Request) (
 		}
 
 		if ss.State() == ServerSessionStatePrePlay && path != ss.setuppedPath {
-			return &base.Response{
-				StatusCode: base.StatusBadRequest,
-			}, liberrors.ErrServerPathHasChanged{Prev: ss.setuppedPath, Cur: path}
+			// some clients send PLAY to the media URL used in SETUP
+			// (i.e. rtsp://host/path/trackID=0) instead of the aggregate URL.
+			if p, q, _, err2 := getPathAndQueryAndTrackID(req.URL); err2 == nil && p == ss.setuppedPath {
+				path, query = p, q
+			} else {
+				return &base.Response{
+					StatusCode: base.StatusBadRequest,
+				}, liberrors.ErrServerPathHasChanged{Prev: ss.setuppedPath, Cur: path}
+			}
 		}
 
 		if ss.state != ServerSessionStatePlay &&
@@ -1283,7 +1326,7 @@ func (ss *ServerSession) handleRequestInner(sc *ServerConn, req *base.Request) (
 				ss.state = ServerSessionStatePlay
 				ss.propsMutex.Unlock()
 
-				ss.udpLastPacketTime.Store(ss.s.timeNow().Unix())
+				ss.udpLastPacketTime.Store(ss.s.TimeNow().Unix())
 
 				ss.timeDecoder = &rtptime.GlobalDecoder{}
 				ss.timeDecoder.Initialize()
@@ -1320,7 +1363,7 @@ func (ss *ServerSession) handleRequestInner(sc *ServerConn, req *base.Request) (
 				ss.setuppedStream.readerSetActive(ss)
 
 				rtpInfo := generateRTPInfo(
-					ss.s.timeNow(),
+					ss.s.TimeNow(),
 					ss.setuppedMediasOrdered,
 					ss.setuppedStream,
 					ss.setuppedPath,
@@ -1377,7 +1420,7 @@ func (ss *ServerSession) handleRequestInner(sc *ServerConn, req *base.Request) (
 			ss.state = ServerSessionStateRecord
 			ss.propsMutex.Unlock()
 
-			ss.udpLastPacketTime.Store(ss.s.timeNow().Unix())
+			ss.udpLastPacketTime.Store(ss.s.TimeNow().Unix())
 
 			ss.timeDecoder = &rtptime.GlobalDecoder{}
 			ss.timeDecoder.Initialize()
@@ -1599,7 +1642,7 @@ func (ss *ServerSession) OnPacketRTCP(medi *description.Media, cb OnPacketRTCPFu
 
 // WritePacketRTP writes a RTP packet to the session.
 func (ss *ServerSession) WritePacketRTP(medi *description.Media, pkt *rtp.Packet) error {
-	return ss.WritePacketRTPWithNTP(medi, pkt, ss.s.timeNow())
+	return ss.WritePacketRTPWithNTP(medi, pkt, ss.s.TimeNow())
 }
 
 // WritePacketRTPWithNTP writes a RTP packet to the session, using the provided NTP as timestamp.
