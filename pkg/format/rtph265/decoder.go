@@ -79,6 +79,19 @@ func auIsOnlySEI(au [][]byte) bool {
 	return true
 }
 
+// auLostItsSlices checks whether an access unit holds parameter sets but no slice,
+// which happens when the slices of the picture were lost on the network.
+func auLostItsSlices(au [][]byte) bool {
+	for _, nalu := range au {
+		typ := h265.NALUType((nalu[0] >> 1) & 0b111111)
+		if typ < h265.NALUType_VPS_NUT {
+			return false
+		}
+	}
+
+	return !auIsOnlySEI(au)
+}
+
 // Decoder is a RTP/H265 decoder.
 // Specification: RFC7798
 type Decoder struct {
@@ -273,7 +286,8 @@ func (d *Decoder) Decode2(pkt *rtp.Packet) ([][]byte, uint32, error) {
 
 	// support splitting access units by timestamp.
 	// (some cameras do not use the Marker field, like the Raythink PD464T)
-	if d.frameBuffer != nil && pkt.Timestamp != d.frameBufferTimestamp {
+	// Parameter sets whose slices were lost are not a picture: they stay in the buffer and lead the next one.
+	if d.frameBuffer != nil && pkt.Timestamp != d.frameBufferTimestamp && !auLostItsSlices(d.frameBuffer) {
 		ret = d.frameBuffer
 		retTimestamp = d.frameBufferTimestamp
 		d.resetFrameBuffer()
