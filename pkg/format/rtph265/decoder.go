@@ -97,6 +97,11 @@ type Decoder struct {
 	frameBufferTimestamp uint32
 	lastNonSEITimestamp  uint32
 	lastNonSEIReceived   bool
+
+	// set when the camera sets the marker on every slice: ignore the marker
+	timestampSplit       bool
+	lastEmittedTimestamp uint32
+	lastEmittedValid     bool
 }
 
 // Init initializes the decoder.
@@ -249,6 +254,20 @@ func (d *Decoder) Decode2(pkt *rtp.Packet) ([][]byte, uint32, error) {
 	}
 	l := len(nalus)
 
+	// Some cameras set the marker on the last packet of every slice, not of every picture.
+	// Such a camera is detected when a slice that is not the first of its picture arrives with
+	// the timestamp of the access unit just emitted. From then on the marker is ignored and
+	// access units are split on timestamp change only, at the cost of one packet of latency.
+	if !d.timestampSplit && d.frameBuffer == nil && d.lastEmittedValid &&
+		pkt.Timestamp == d.lastEmittedTimestamp && startsWithNonFirstSlice(nalus) {
+		d.timestampSplit = true
+	}
+
+	// drop the rest of a picture whose access unit has already been emitted
+	if d.timestampSplit && d.lastEmittedValid && pkt.Timestamp == d.lastEmittedTimestamp {
+		return nil, 0, ErrMorePacketsNeeded
+	}
+
 	var ret [][]byte
 	var retTimestamp uint32
 
@@ -269,7 +288,7 @@ func (d *Decoder) Decode2(pkt *rtp.Packet) ([][]byte, uint32, error) {
 			return nil, 0, err
 		}
 
-		if !pkt.Marker {
+		if d.timestampSplit || !pkt.Marker {
 			return nil, 0, ErrMorePacketsNeeded
 		}
 
@@ -277,6 +296,9 @@ func (d *Decoder) Decode2(pkt *rtp.Packet) ([][]byte, uint32, error) {
 		retTimestamp = d.frameBufferTimestamp
 		d.resetFrameBuffer()
 	}
+
+	d.lastEmittedTimestamp = retTimestamp
+	d.lastEmittedValid = true
 
 	// Drop trailing SEI-only access units, since they are supposed to lead access units.
 	// These cause problems in downstream components (DTS extractor, recorder).
@@ -291,6 +313,21 @@ func (d *Decoder) Decode2(pkt *rtp.Packet) ([][]byte, uint32, error) {
 	}
 
 	return ret, retTimestamp, nil
+}
+
+// startsWithNonFirstSlice checks whether the first VCL NALU is a slice that is not
+// the first of its picture (first_slice_segment_in_pic_flag = 0, the first bit after
+// the 2-byte NALU header).
+func startsWithNonFirstSlice(nalus [][]byte) bool {
+	for _, nalu := range nalus {
+		if len(nalu) < 3 {
+			continue
+		}
+		if h265.NALUType((nalu[0]>>1)&0b111111) < h265.NALUType_VPS_NUT {
+			return nalu[2]&0x80 == 0
+		}
+	}
+	return false
 }
 
 func (d *Decoder) resetFrameBuffer() {

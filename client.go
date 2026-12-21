@@ -1765,6 +1765,18 @@ func (c *Client) doSetup(
 
 	var protocol Protocol
 
+	// A session uses one transport for all medias. Inspect the entire DESCRIBE
+	// before the first SETUP, since a later media can require TCP.
+	hasH264Mode0 := hasH264PacketizationMode0(medi.Formats)
+	if c.lastDescribeDesc != nil {
+		for _, describedMedia := range c.lastDescribeDesc.Medias {
+			if hasH264PacketizationMode0(describedMedia.Formats) {
+				hasH264Mode0 = true
+				break
+			}
+		}
+	}
+
 	// use protocol and secure flag from previous SETUP calls
 	if c.setuppedTransport != nil {
 		protocol = c.setuppedTransport.Protocol
@@ -1775,7 +1787,7 @@ func (c *Client) doSetup(
 		case c.Protocol != nil:
 			protocol = *c.Protocol
 
-		case hasH264PacketizationMode0(medi.Formats) && (c.state == clientStateInitial || c.state == clientStatePrePlay):
+		case hasH264Mode0 && (c.state == clientStateInitial || c.state == clientStatePrePlay):
 			c.OnTransportSwitch(liberrors.ErrClientSwitchToTCPDueToH2640{})
 			protocol = ProtocolTCP
 
@@ -1979,9 +1991,16 @@ func (c *Client) doSetup(
 	}
 
 	var thRes headers.Transport
-	err = thRes.Unmarshal(res.Header["Transport"])
-	if err != nil {
-		return nil, liberrors.ErrClientTransportHeaderInvalid{Err: err}
+
+	// some cameras do not send a Transport header when using TCP.
+	// in this case, assume that the requested interleaved IDs have been accepted.
+	if _, ok := res.Header["Transport"]; !ok && protocol == ProtocolTCP {
+		thRes = th
+	} else {
+		err = thRes.Unmarshal(res.Header["Transport"])
+		if err != nil {
+			return nil, liberrors.ErrClientTransportHeaderInvalid{Err: err}
+		}
 	}
 
 	switch protocol {
